@@ -54,6 +54,13 @@ determines which version the installer downloads.
   The target from 64 GB is 40.5 GB at 131,072 tokens and 48.3 GB from 96 GB.
   By [@spikezz](https://github.com/spikezz) in
   [#145](https://github.com/carloslfu/slotstream/pull/145).
+- Return disk-restored prefix buffers to the system when MLX releases them.
+  They were allocated with `posix_memalign`, and after `free` they stayed
+  charged to the process outside the memory plan, so a long conversation
+  restored from disk twice could exceed its memory target. By
+  [@spikezz](https://github.com/spikezz) in
+  [#147](https://github.com/carloslfu/slotstream/pull/147), reported in
+  [#146](https://github.com/carloslfu/slotstream/issues/146).
 
 ## 0.2.30 - 2026-10-19
 
