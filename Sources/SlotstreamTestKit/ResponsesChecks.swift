@@ -246,6 +246,25 @@ extension Catalogue {
             c.expect("member keeps the namespace description", r.tools.first?.description.hasPrefix("Tools for spawning") == true)
             c.equal("namespaces remembered", r.namespaces, ["multi_agent_v1"])
             c.equal("a namespaced call replays under its dotted name", r.messages.first { $0.role == "assistant" }?.toolCalls.first?.name, "multi_agent_v1.wait_agent")
+            let echoedOut: [String: Any] = ["type": "function_call_output", "call_id": "call_9",
+                "name": "wait_agent", "namespace": "multi_agent_v1", "output": "done"]
+            let rEchoed = try parse(["tools": [bundle], "input": [["role": "user", "content": "go"], call, echoedOut, ["role": "user", "content": "and?"]]])
+            c.equal("namespaced output echoing namespace and bare name replays", rEchoed.messages.first { $0.role == "tool" }?.toolName, "multi_agent_v1.wait_agent")
+            let flatOut: [String: Any] = ["type": "function_call_output", "call_id": "call_9",
+                "name": "multi_agent_v1.wait_agent", "namespace": NSNull(), "output": "done"]
+            let rFlat = try parse(["tools": [bundle], "input": [["role": "user", "content": "go"], call, flatOut, ["role": "user", "content": "and?"]]])
+            c.equal("namespaced output with flattened name and null namespace replays", rFlat.messages.first { $0.role == "tool" }?.toolName, "multi_agent_v1.wait_agent")
+            let nsOnlyOut: [String: Any] = ["type": "function_call_output", "call_id": "call_9",
+                "namespace": "multi_agent_v1", "output": "done"]
+            let rNsOnly = try parse(["tools": [bundle], "input": [["role": "user", "content": "go"], call, nsOnlyOut, ["role": "user", "content": "and?"]]])
+            c.equal("namespaced output with matching namespace only replays", rNsOnly.messages.first { $0.role == "tool" }?.toolName, "multi_agent_v1.wait_agent")
+            let customNsCall: [String: Any] = ["type": "custom_tool_call", "call_id": "call_cns",
+                "name": "patch", "namespace": "multi_agent_v1", "input": "*** Begin Patch\n*** End Patch"]
+            let customNsOut: [String: Any] = ["type": "custom_tool_call_output", "call_id": "call_cns",
+                "name": "patch", "namespace": "multi_agent_v1", "output": "applied"]
+            let rCustomNs = try parse(["input": [["role": "user", "content": "go"], customNsCall, customNsOut, ["role": "user", "content": "and?"]]])
+            c.equal("namespaced custom call replays under its dotted name", rCustomNs.messages.first { $0.role == "assistant" }?.toolCalls.first?.name, "multi_agent_v1.patch")
+            c.equal("namespaced custom output keeps its dotted call name", rCustomNs.messages.first { $0.role == "tool" }?.toolName, "multi_agent_v1.patch")
             let stream = ResponsesDialect.ResponseStream(model: "m", id: "resp_ns", createdAt: 1, namespaces: r.namespaces)
             let frames = stream.functionCall(ParsedToolCall(id: "call_9", name: "multi_agent_v1.wait_agent", arguments: ["timeout_ms": .int(5)]))
             let data = frames.last?.split(separator: "\n").first { $0.hasPrefix("data: ") }.map { String($0.dropFirst("data: ".count)) } ?? "{}"
@@ -260,6 +279,27 @@ extension Catalogue {
         } catch { c.expect("namespace bundle parses", false, "\(error)") }
         c.expect("non-function namespace member refused", rejected(["tools": [["type": "namespace", "name": "ns",
             "tools": [["type": "custom", "name": "x", "format": ["type": "grammar"]]]]]], "unsupported_tool"))
+        let nsCall: [String: Any] = ["type": "function_call", "call_id": "call_ns", "name": "wait_agent",
+            "namespace": "multi_agent_v1", "arguments": "{}"]
+        c.expect("output with mismatched namespace and name refused", rejected(["input": [["role": "user", "content": "go"], nsCall,
+            ["type": "function_call_output", "call_id": "call_ns", "name": "wait_agent", "namespace": "other_ns", "output": "done"]]], "invalid_request"))
+        c.expect("output with mismatched namespace only refused", rejected(["input": [["role": "user", "content": "go"], nsCall,
+            ["type": "function_call_output", "call_id": "call_ns", "namespace": "other_ns", "output": "done"]]], "invalid_request"))
+        c.expect("output with bare name missing its call namespace refused", rejected(["input": [["role": "user", "content": "go"], nsCall,
+            ["type": "function_call_output", "call_id": "call_ns", "name": "wait_agent", "output": "done"]]], "invalid_request"))
+        c.expect("output claiming namespace for un-namespaced dotted call refused", rejected(["input": [["role": "user", "content": "go"],
+            ["type": "function_call", "call_id": "call_dot", "name": "a.b", "arguments": "{}"],
+            ["type": "function_call_output", "call_id": "call_dot", "name": "b", "namespace": "a", "output": "done"]]], "invalid_request"))
+        c.expect("non-string namespace on function_call refused", rejected(["input": [["role": "user", "content": "go"],
+            ["type": "function_call", "call_id": "call_badns", "name": "wait_agent", "namespace": 1, "arguments": "{}"],
+            ["type": "function_call_output", "call_id": "call_badns", "output": "done"]]], "invalid_request"))
+        c.expect("non-string namespace on custom_tool_call refused", rejected(["input": [["role": "user", "content": "go"],
+            ["type": "custom_tool_call", "call_id": "call_badcns", "name": "patch", "namespace": 1, "input": "x"],
+            ["type": "custom_tool_call_output", "call_id": "call_badcns", "output": "done"]]], "invalid_request"))
+        c.expect("non-string name on function_call_output refused", rejected(["input": [["role": "user", "content": "go"], nsCall,
+            ["type": "function_call_output", "call_id": "call_ns", "name": 1, "output": "done"]]], "invalid_request"))
+        c.expect("non-string namespace on function_call_output refused", rejected(["input": [["role": "user", "content": "go"], nsCall,
+            ["type": "function_call_output", "call_id": "call_ns", "namespace": 1, "output": "done"]]], "invalid_request"))
         var strict = codexExecCommandTool; strict["strict"] = true
         c.expect("strict schema guarantee is not invented", rejected(["tools": [strict]], "unsupported_tool"))
         c.expect("allowed_tools choice refused", rejected(["tool_choice": ["type": "allowed_tools", "mode": "auto", "tools": []]], "unsupported_field"))
