@@ -244,6 +244,11 @@ public enum GatewayDialect {
             }
             stops = sequences
         }
+        let reasoning: Reasoning
+        switch parseReasoning(json["reasoning"]) {
+        case .success(let r): reasoning = r
+        case .failure(let e): return .failure(e)
+        }
 
         return .success(
             Request(
@@ -254,7 +259,22 @@ public enum GatewayDialect {
                 topK: int(json["topK"]),
                 presencePenalty: num(json["presencePenalty"]).map { Float($0) },
                 seed: int(json["seed"]), stopSequences: stops,
-                reasoning: mapReasoning(json["reasoning"]), modelID: modelID))
+                reasoning: reasoning, modelID: modelID))
+    }
+
+    static func parseReasoning(_ raw: Any?) -> Result<Reasoning, Failure> {
+        guard let raw else { return .success(Reasoning(thinking: false, effort: nil)) }
+        if let label = raw as? String { return .success(mapReasoning(label)) }
+        guard let object = raw as? [String: Any] else {
+            return .failure(Failure("invalid_request", "`reasoning` must be text or an object"))
+        }
+        if let effort = object["effort"], !(effort is NSNull) {
+            guard let label = effort as? String else {
+                return .failure(Failure("invalid_request", "`reasoning.effort` must be text"))
+            }
+            return .success(mapReasoning(label))
+        }
+        return .success(Reasoning(thinking: false, effort: nil))
     }
 
     /// fx sends `reasoning` as a bare effort label, and only when the catalogue
@@ -275,6 +295,9 @@ public enum GatewayDialect {
 
     /// v4 prompt messages to template messages.
     public static func mapPrompt(_ raw: [[String: Any]]) -> Result<[ChatMessage], Failure> {
+        guard !raw.isEmpty else {
+            return .failure(Failure("invalid_prompt", "`prompt` must contain at least one message"))
+        }
         var out: [ChatMessage] = []
         var systems: [String] = []
         var sawNonSystem = false
@@ -299,14 +322,26 @@ public enum GatewayDialect {
                             "system_after_conversation",
                             "prompt[\(i)]: a system message may not follow another role"))
                 }
-                systems.append(stringContent(m["content"]))
+                switch systemContent(m["content"], index: i) {
+                case .success(let text): systems.append(text)
+                case .failure(let e): return .failure(e)
+                }
             case "user":
                 sawNonSystem = true
+                guard let content = m["content"] as? [[String: Any]] else {
+                    return .failure(Failure("invalid_prompt",
+                        "prompt[\(i)]: user `content` must be an array of content parts"))
+                }
                 var parts: [String] = []
                 var images: [String] = []
-                for p in (m["content"] as? [[String: Any]] ?? []) {
+                for p in content {
                     switch p["type"] as? String {
-                    case "text": parts.append(p["text"] as? String ?? "")
+                    case "text":
+                        guard let text = p["text"] as? String else {
+                            return .failure(Failure("invalid_prompt",
+                                "prompt[\(i)]: text part needs string `text`"))
+                        }
+                        parts.append(text)
                     case "file":
                         // fx sends a picture as a file part with an image
                         // media type and inline `data`. Anything else — a PDF,
@@ -350,13 +385,27 @@ public enum GatewayDialect {
                 out.append(user)
             case "assistant":
                 sawNonSystem = true
+                guard let content = m["content"] as? [[String: Any]] else {
+                    return .failure(Failure("invalid_prompt",
+                        "prompt[\(i)]: assistant `content` must be an array of content parts"))
+                }
                 var text: [String] = []
                 var reasoning: [String] = []
                 var calls: [ParsedToolCall] = []
-                for p in (m["content"] as? [[String: Any]] ?? []) {
+                for p in content {
                     switch p["type"] as? String {
-                    case "text": text.append(p["text"] as? String ?? "")
-                    case "reasoning": reasoning.append(p["text"] as? String ?? "")
+                    case "text":
+                        guard let value = p["text"] as? String else {
+                            return .failure(Failure("invalid_prompt",
+                                "prompt[\(i)]: text part needs string `text`"))
+                        }
+                        text.append(value)
+                    case "reasoning":
+                        guard let value = p["text"] as? String else {
+                            return .failure(Failure("invalid_prompt",
+                                "prompt[\(i)]: reasoning part needs string `text`"))
+                        }
+                        reasoning.append(value)
                     case "tool-call":
                         let id = p["toolCallId"] as? String ?? ""
                         let name = p["toolName"] as? String ?? ""
@@ -399,7 +448,11 @@ public enum GatewayDialect {
                         toolCalls: calls))
             case "tool":
                 sawNonSystem = true
-                for p in (m["content"] as? [[String: Any]] ?? []) {
+                guard let content = m["content"] as? [[String: Any]] else {
+                    return .failure(Failure("invalid_prompt",
+                        "prompt[\(i)]: tool `content` must be an array of tool-result parts"))
+                }
+                for p in content {
                     guard p["type"] as? String == "tool-result" else {
                         return .failure(
                             Failure(
@@ -411,7 +464,7 @@ public enum GatewayDialect {
                         return .failure(Failure("invalid_tool_result",
                             "prompt[\(i)]: a tool result must answer an outstanding toolCallId exactly once"))
                     }
-                    if let supplied = p["toolName"], supplied as? String != name {
+                    if let supplied = p["toolName"], !(supplied is NSNull), supplied as? String != name {
                         return .failure(Failure("invalid_tool_result",
                             "prompt[\(i)]: tool result name does not match its call"))
                     }
@@ -499,12 +552,27 @@ public enum GatewayDialect {
         }
     }
 
-    static func stringContent(_ raw: Any?) -> String {
-        if let s = raw as? String { return s }
-        if let parts = raw as? [[String: Any]] {
-            return parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
+    static func systemContent(_ raw: Any?, index: Int) -> Result<String, Failure> {
+        if let s = raw as? String { return .success(s) }
+        guard let parts = raw as? [[String: Any]] else {
+            return .failure(Failure("invalid_prompt",
+                "prompt[\(index)]: system `content` must be text or an array of text parts"))
         }
-        return ""
+        var texts: [String] = []
+        for p in parts {
+            if let kind = p["type"], !(kind is NSNull) {
+                guard kind as? String == "text" else {
+                    return .failure(Failure("unsupported_part",
+                        "prompt[\(index)]: system message carries text parts only"))
+                }
+            }
+            guard let t = p["text"] as? String else {
+                return .failure(Failure("invalid_prompt",
+                    "prompt[\(index)]: system text part needs string `text`"))
+            }
+            texts.append(t)
+        }
+        return .success(texts.joined(separator: "\n"))
     }
 
     static func num(_ v: Any?) -> Double? {

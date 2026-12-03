@@ -15,6 +15,7 @@ extension Catalogue {
             Check("gateway-numeric", tier: .t0) { gatewayNumeric() },
             Check("gateway-tool-selection", tier: .t0) { gatewayToolSelection() },
             Check("gateway-request-shapes", tier: .t0) { gatewayRequestShapes() },
+            Check("gateway-prompt-shapes", tier: .t0) { gatewayPromptShapes() },
             Check("gateway-call-input-shapes", tier: .t0) { gatewayCallInputShapes() },
             Check("gateway-result-output-shapes", tier: .t0) { gatewayResultOutputShapes() },
             Check("gateway-prompt", tier: .t0) { gatewayPrompt() },
