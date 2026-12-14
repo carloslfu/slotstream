@@ -424,7 +424,7 @@ public enum ResponsesDialect {
     static func parseItems(_ items: [Any], leadingSystems systems: inout [String]) throws -> [ChatMessage] {
         var out: [ChatMessage] = []
         var assistant: ChatMessage?
-        var pending: [String: String] = [:]
+        var pending: [String: (name: String, namespace: String)] = [:]
         var pendingOrder: [String] = []
         var pendingResults: [String: ChatMessage] = [:]
         var callIds = Set<String>()
@@ -440,6 +440,13 @@ public enum ResponsesDialect {
             if !pending.isEmpty && (assistant?.toolCalls.count != pending.count || !pendingResults.isEmpty) {
                 throw Failure("invalid_request", "input[\(index)] must first supply outputs for outstanding function calls")
             }
+        }
+        func optionalText(_ item: [String: Any], _ key: String, at index: Int) throws -> String {
+            guard let raw = item[key] else { return "" }
+            guard let text = raw as? String else {
+                throw Failure("invalid_request", "input[\(index)].\(key) must be text")
+            }
+            return text
         }
 
         for (i, rawItem) in items.enumerated() {
@@ -497,7 +504,7 @@ public enum ResponsesDialect {
                 try requireOpenAssistant(at: i)
                 try require(item, "input[\(i)]", allowed: ["type", "id", "call_id", "name", "arguments", "status", "namespace", "internal_chat_message_metadata_passthrough"])
                 guard let bare = item["name"] as? String, !bare.isEmpty else { throw Failure("invalid_request", "input[\(i)] needs a function name") }
-                let namespace = item["namespace"] as? String ?? ""
+                let namespace = try optionalText(item, "namespace", at: i)
                 let name = namespace.isEmpty ? bare : namespace + "." + bare
                 guard let id = item["call_id"] as? String, !id.isEmpty else { throw Failure("invalid_request", "input[\(i)] needs a call_id") }
                 guard callIds.insert(id).inserted else { throw Failure("invalid_request", "input[\(i)]: duplicate call_id '\(id)'") }
@@ -516,12 +523,14 @@ public enum ResponsesDialect {
                 var a = openAssistant()
                 a.toolCalls.append(ParsedToolCall(id: id, name: name, arguments: arguments))
                 assistant = a
-                pending[id] = name
+                pending[id] = (name: name, namespace: namespace)
                 pendingOrder.append(id)
             case "custom_tool_call":
                 try requireOpenAssistant(at: i)
                 try require(item, "input[\(i)]", allowed: ["type", "id", "call_id", "name", "input", "status", "namespace", "internal_chat_message_metadata_passthrough"])
-                guard let name = item["name"] as? String, !name.isEmpty else { throw Failure("invalid_request", "input[\(i)] needs a tool name") }
+                guard let bare = item["name"] as? String, !bare.isEmpty else { throw Failure("invalid_request", "input[\(i)] needs a tool name") }
+                let namespace = try optionalText(item, "namespace", at: i)
+                let name = namespace.isEmpty ? bare : namespace + "." + bare
                 guard let id = item["call_id"] as? String, !id.isEmpty else { throw Failure("invalid_request", "input[\(i)] needs a call_id") }
                 guard callIds.insert(id).inserted else { throw Failure("invalid_request", "input[\(i)]: duplicate call_id '\(id)'") }
                 guard let input = item["input"] as? String else { throw Failure("invalid_request", "input[\(i)].input must be text") }
@@ -529,19 +538,27 @@ public enum ResponsesDialect {
                 var a = openAssistant()
                 a.toolCalls.append(ParsedToolCall(id: id, name: name, arguments: ["input": .string(input)], order: ["input"]))
                 assistant = a
-                pending[id] = name
+                pending[id] = (name: name, namespace: namespace)
                 pendingOrder.append(id)
             case "function_call_output", "custom_tool_call_output":
                 try require(item, "input[\(i)]", allowed: ["type", "id", "call_id", "output", "status", "name", "namespace", "internal_chat_message_metadata_passthrough"])
-                guard let id = item["call_id"] as? String, let name = pending.removeValue(forKey: id) else {
+                guard let id = item["call_id"] as? String, let call = pending.removeValue(forKey: id) else {
                     throw Failure("invalid_request", "input[\(i)]: function_call_output must answer an outstanding call_id exactly once")
                 }
-                if let supplied = item["name"] as? String, !supplied.isEmpty, supplied != name {
-                    throw Failure("invalid_request", "input[\(i)]: output name does not match its call")
+                let suppliedNamespace = try optionalText(item, "namespace", at: i)
+                let suppliedName = try optionalText(item, "name", at: i)
+                if !suppliedNamespace.isEmpty && suppliedNamespace != call.namespace {
+                    throw Failure("invalid_request", "input[\(i)]: output namespace does not match its call")
+                }
+                if !suppliedName.isEmpty {
+                    let qualified = suppliedNamespace.isEmpty ? suppliedName : suppliedNamespace + "." + suppliedName
+                    if qualified != call.name {
+                        throw Failure("invalid_request", "input[\(i)]: output name does not match its call")
+                    }
                 }
                 flushAssistant()
                 let content = try parseToolOutput(item["output"], at: "input[\(i)]")
-                var result = ChatMessage(role: "tool", content: content.text, toolCallId: id, toolName: name)
+                var result = ChatMessage(role: "tool", content: content.text, toolCallId: id, toolName: call.name)
                 result.images = content.images
                 pendingResults[id] = result
                 if pending.isEmpty {
