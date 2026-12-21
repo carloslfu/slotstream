@@ -174,4 +174,130 @@ extension Catalogue {
         c.equal("media output remains unsupported", gatewayIntegrityFailure(gatewayIntegrityHistory(input: input, output: ["type": "content", "value": [["type": "file", "mediaType": "image/png"]]])), "unsupported_tool_output")
         return c.report()
     }
+
+    static func gatewayPromptShapes() -> CheckReport {
+        var c = CheckBuilder("gateway-prompt-shapes")
+        let validCall: [String: Any] = ["type": "tool-call", "toolCallId": "c1", "toolName": "read_file", "input": ["path": "a"]]
+        let validResult: [String: Any] = ["type": "tool-result", "toolCallId": "c1", "toolName": "read_file",
+                                          "output": ["type": "text", "value": "ok"]]
+
+        // Empty prompt array must not silently succeed with zero messages.
+        c.equal("empty prompt rejected", gatewayIntegrityFailure(fxBody(prompt: [])), "invalid_prompt")
+
+        // Malformed system content must not silently become an empty system turn.
+        let badSystemContent: [(String, Any?)] = [
+            ("missing", nil), ("null", NSNull()), ("number", 1), ("bool", true), ("object", [:] as [String: Any]),
+            ("mixed array", [["type": "text", "text": "ok"], "bad"] as [Any]),
+            ("missing part text", [["type": "text"]]),
+            ("null part text", [["type": "text", "text": NSNull()]]),
+            ("numeric part text", [["type": "text", "text": 7]]),
+        ]
+        for (label, content) in badSystemContent {
+            var sys: [String: Any] = ["role": "system"]
+            if let content { sys["content"] = content }
+            c.equal("system content rejects \(label)", gatewayIntegrityFailure(fxBody(prompt: [sys, gatewayIntegrityUser])), "invalid_prompt")
+        }
+        c.equal("system rejects file part", gatewayIntegrityFailure(fxBody(prompt: [
+            ["role": "system", "content": [["type": "file", "mediaType": "image/png", "data": "aGk="]]],
+            gatewayIntegrityUser,
+        ])), "unsupported_part")
+        if case .success(let r) = gatewayIntegrityParse(fxBody(prompt: [
+            ["role": "system", "content": [["type": "text", "text": "one"], ["type": "text", "text": "two"]]],
+            ["role": "system", "content": [["text": "three"]]],
+            gatewayIntegrityUser,
+        ])) {
+            c.equal("system text part arrays join cleanly", r.messages.first?.content, "one\ntwo\n\nthree")
+        } else { c.expect("valid system part arrays parse", false) }
+
+        // Malformed user content and text parts must not silently become empty user text.
+        let badUserContent: [(String, Any?)] = [
+            ("missing", nil), ("null", NSNull()), ("plain text", "hi"), ("number", 1), ("object", [:] as [String: Any]),
+            ("mixed array", [["type": "text", "text": "ok"], "bad"] as [Any]),
+            ("missing part text", [["type": "text"]]),
+            ("null part text", [["type": "text", "text": NSNull()]]),
+            ("numeric part text", [["type": "text", "text": 7]]),
+        ]
+        for (label, content) in badUserContent {
+            var msg: [String: Any] = ["role": "user"]
+            if let content { msg["content"] = content }
+            c.equal("user content rejects \(label)", gatewayIntegrityFailure(fxBody(prompt: [msg])), "invalid_prompt")
+        }
+        c.expect("empty string user text part remains valid",
+            gatewayIntegrityFailure(fxBody(prompt: [["role": "user", "content": [["type": "text", "text": ""]]]])) == nil)
+
+        // Malformed assistant content, text parts, and reasoning parts must not silently drop history.
+        let badAssistantContent: [(String, Any?)] = [
+            ("missing", nil), ("null", NSNull()), ("plain text", "hi"), ("number", 1), ("object", [:] as [String: Any]),
+            ("mixed array", [["type": "text", "text": "ok"], 42] as [Any]),
+            ("missing text", [["type": "text"]]),
+            ("null text", [["type": "text", "text": NSNull()]]),
+            ("numeric text", [["type": "text", "text": 7]]),
+            ("missing reasoning text", [["type": "reasoning"]]),
+            ("null reasoning text", [["type": "reasoning", "text": NSNull()]]),
+            ("numeric reasoning text", [["type": "reasoning", "text": 7]]),
+        ]
+        for (label, content) in badAssistantContent {
+            var msg: [String: Any] = ["role": "assistant"]
+            if let content { msg["content"] = content }
+            c.equal("assistant content rejects \(label)",
+                gatewayIntegrityFailure(fxBody(prompt: [gatewayIntegrityUser, msg, gatewayIntegrityUser])), "invalid_prompt")
+        }
+        if case .success(let r) = gatewayIntegrityParse(fxBody(prompt: [
+            gatewayIntegrityUser,
+            ["role": "assistant", "content": [["type": "reasoning", "text": "plan"], ["type": "text", "text": "done"]]],
+            gatewayIntegrityUser,
+        ])) {
+            c.equal("valid assistant reasoning preserved", r.messages[1].reasoning, "plan")
+            c.equal("valid assistant text preserved", r.messages[1].content, "done")
+        } else { c.expect("valid assistant reasoning and text parse", false) }
+
+        // Malformed tool message content must not silently skip the tool turn.
+        let badToolContent: [(String, Any?)] = [
+            ("missing", nil), ("null", NSNull()), ("plain text", "ok"), ("number", 1), ("object", [:] as [String: Any]),
+            ("mixed array", [validResult, "bad"] as [Any]),
+        ]
+        for (label, content) in badToolContent {
+            var msg: [String: Any] = ["role": "tool"]
+            if let content { msg["content"] = content }
+            c.equal("tool content rejects \(label)",
+                gatewayIntegrityFailure(fxBody(prompt: [
+                    gatewayIntegrityUser,
+                    ["role": "assistant", "content": [validCall]],
+                    msg,
+                ])), "invalid_prompt")
+            c.equal("orphan tool content rejects \(label)",
+                gatewayIntegrityFailure(fxBody(prompt: [gatewayIntegrityUser, msg])), "invalid_prompt")
+        }
+        var nullToolName = validResult; nullToolName["toolName"] = NSNull()
+        if case .success(let r) = gatewayIntegrityParse(fxBody(prompt: [
+            gatewayIntegrityUser,
+            ["role": "assistant", "content": [validCall]],
+            ["role": "tool", "content": [nullToolName]],
+        ])) {
+            c.equal("null optional toolName falls back to call name", r.messages.last?.toolName, "read_file")
+        } else { c.expect("null optional toolName parses", false) }
+        var numericToolName = validResult; numericToolName["toolName"] = 7
+        c.equal("numeric toolName rejected", gatewayIntegrityFailure(fxBody(prompt: [
+            gatewayIntegrityUser,
+            ["role": "assistant", "content": [validCall]],
+            ["role": "tool", "content": [numericToolName]],
+        ])), "invalid_tool_result")
+
+        // Malformed reasoning settings must not silently become thinking: false.
+        let badReasoning: [(String, Any)] = [
+            ("number", 1), ("bool", true), ("array", ["high"]),
+            ("numeric effort", ["effort": 1]), ("bool effort", ["effort": true]),
+        ]
+        for (label, value) in badReasoning {
+            c.equal("reasoning rejects \(label)",
+                gatewayIntegrityFailure(fxBody(prompt: [gatewayIntegrityUser], extra: ["reasoning": value])), "invalid_request")
+        }
+        if case .success(let r) = gatewayIntegrityParse(fxBody(prompt: [gatewayIntegrityUser], extra: ["reasoning": ["effort": "medium"]])) {
+            c.expect("object reasoning effort accepted", r.reasoning.thinking && r.reasoning.effort == "medium")
+        } else { c.expect("object reasoning effort parses", false) }
+        if case .success(let r) = gatewayIntegrityParse(fxBody(prompt: [gatewayIntegrityUser], extra: ["reasoning": ["effort": NSNull()]])) {
+            c.expect("null object reasoning effort defaults off", !r.reasoning.thinking && r.reasoning.effort == nil)
+        } else { c.expect("null object reasoning effort parses", false) }
+        return c.report()
+    }
 }
